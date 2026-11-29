@@ -1,0 +1,92 @@
+# CI/CD pipeline: test -> build -> scan -> push -> deploy -> smoke test
+# Triggered on every push to main (see terraform/cloudbuild.tf).
+# Manual run: see scripts/manual-build.sh
+
+substitutions:
+  _REGION: us-central1
+  _REPO: app-images
+  _SERVICE: cloudbuild-cicd-demo
+
+options:
+  # Required when the build runs as a user-managed service account
+  logging: CLOUD_LOGGING_ONLY
+
+timeout: 1200s
+
+steps:
+  # 1. CI - unit tests
+  - id: unit-tests
+    name: python:3.12-slim
+    dir: app
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        pip install --quiet --no-cache-dir -r requirements.txt -r requirements-dev.txt
+        python -m pytest -q tests
+
+  # 2. Build the container image (tagged with the commit SHA)
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$SHORT_SHA
+      - app
+
+  # 3. Export the image so it can be scanned before being pushed
+  - id: export-image
+    name: gcr.io/cloud-builders/docker
+    args:
+      - save
+      - -o
+      - /workspace/image.tar
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$SHORT_SHA
+
+  # 4. Security gate - fail the pipeline on fixable CRITICAL vulnerabilities
+  - id: vuln-scan
+    name: aquasec/trivy:latest
+    args:
+      - image
+      - --input
+      - /workspace/image.tar
+      - --severity
+      - CRITICAL
+      - --ignore-unfixed
+      - --exit-code
+      - "1"
+      - --no-progress
+
+  # 5. Push to Artifact Registry (only reached if tests + scan passed)
+  - id: push
+    name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$SHORT_SHA
+
+  # 6. CD - deploy the new revision to Cloud Run
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE}
+      - --image=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$SHORT_SHA
+      - --region=${_REGION}
+      - --update-env-vars=APP_VERSION=$SHORT_SHA
+      - --quiet
+
+  # 7. Smoke test - the live service must answer and report the new version
+  - id: smoke-test
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        URL=$(gcloud run services describe ${_SERVICE} --region=${_REGION} --format='value(status.url)')
+        echo "Service URL: $$URL"
+        curl -fsS "$$URL/health" | grep -q '"status":"ok"'
+        curl -fsS "$$URL/" | grep -q "$SHORT_SHA"
+        echo "Smoke test passed - version $SHORT_SHA is live"

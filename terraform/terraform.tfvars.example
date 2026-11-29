@@ -1,0 +1,5 @@
+project_id = "ttyn-cicd-cloudbuild-XXXX"
+region     = "us-central1"
+
+# Second apply only - copy from Cloud Build > Repositories (2nd gen)
+# cloudbuild_repository_id = "projects/ttyn-cicd-cloudbuild-XXXX/locations/us-central1/connections/github/repositories/ttynico-gcp-cloudbuild-cicd"
